@@ -10,12 +10,12 @@ import json
 import os
 from typing import Any
 
-from groq import Groq
+from groq import Groq, APIStatusError, APIConnectionError
 
 from pipeline.channel_presets import ChannelPreset
 from pipeline.story_history import history_prompt_block
 
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 
 
 # ── Language-specific word-count guidance ──────────────────────────────
@@ -273,18 +273,48 @@ def _call_groq(
     *,
     temperature: float = 0.85,
 ) -> dict[str, Any]:
-    client = Groq(api_key=os.environ["GROQ_API_KEY"])
-    resp = client.chat.completions.create(
-        model=GROQ_MODEL,
-        messages=[
-            {"role": "system", "content": preset["groq_system_hint"]},
-            {"role": "user", "content": user},
-        ],
-        temperature=temperature,
-        max_tokens=3072,
-        response_format={"type": "json_object"},
-    )
-    raw = resp.choices[0].message.content
-    if not raw:
-        raise RuntimeError("Empty Groq response")
-    return json.loads(raw)
+    client = Groq(api_key=os.environ["GROQ_API_KEY"], max_retries=2, timeout=45.0)
+    candidates = list(dict.fromkeys([
+        GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b",
+        "llama-3.1-8b-instant",
+    ]))
+    # Discover accessible text models as a last resort; exclude non-chat models.
+    try:
+        for item in client.models.list().data:
+            name = item.id
+            if any(x in name.lower() for x in ("llama", "qwen", "gpt-oss", "kimi")) and not any(
+                x in name.lower() for x in ("guard", "embed", "vision", "whisper", "safety")
+            ) and name not in candidates:
+                candidates.append(name)
+    except (APIStatusError, APIConnectionError):
+        pass
+
+    last_error = None
+    for model in candidates:
+        print(f"Groq: trying model {model}", flush=True)
+        try:
+            resp = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": preset["groq_system_hint"]},
+                    {"role": "user", "content": user},
+                ],
+                temperature=temperature,
+                max_completion_tokens=4096,
+                response_format={"type": "json_object"},
+            )
+            raw = resp.choices[0].message.content
+            data = json.loads(raw or "")
+            if not isinstance(data, dict):
+                raise ValueError("Expected JSON object")
+            print(f"Groq: selected model {model}", flush=True)
+            return data
+        except APIStatusError as exc:
+            if exc.status_code not in (400, 403, 404, 422, 429, 500, 502, 503, 504):
+                raise
+            last_error = exc
+            print(f"Groq: {model} failed (HTTP {exc.status_code}); trying fallback", flush=True)
+        except (APIConnectionError, ValueError) as exc:
+            last_error = exc
+            print(f"Groq: {model} failed ({type(exc).__name__}); trying fallback", flush=True)
+    raise RuntimeError("All Groq script-generation models failed") from last_error
