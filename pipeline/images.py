@@ -1,9 +1,12 @@
-"""Image generation via DeAPI.ai (async: submit → poll → download)."""
+"""Image generation with optional providers and validated image output."""
 from __future__ import annotations
 
 import os
 import random
 import time
+import subprocess
+import tempfile
+from urllib.parse import quote
 from pathlib import Path
 
 import httpx
@@ -112,6 +115,76 @@ def _deapi_generate(
         raise RuntimeError(f"DeAPI timed out after {max_polls} polls for {request_id}")
 
 
+# Avoid repeatedly calling a failed provider for every scene in one run.
+_DISABLED_PROVIDERS: set[str] = set()
+
+
+def _pollinations(prompt: str, width: int, height: int) -> bytes:
+    key = os.environ.get("POLLINATIONS_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("POLLINATIONS_API_KEY not set")
+    url = "https://gen.pollinations.ai/image/" + quote(prompt, safe="")
+    response = httpx.get(
+        url, params={"model": "flux", "width": width, "height": height,
+                     "seed": random.randint(1, 999999)},
+        headers={"Authorization": f"Bearer {key}"},
+        timeout=60.0, follow_redirects=True,
+    )
+    response.raise_for_status()
+    return response.content
+
+
+def _huggingface(prompt: str, width: int, height: int) -> bytes:
+    token = os.environ.get("HF_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("HF_TOKEN not set")
+    model = os.environ.get("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell")
+    response = httpx.post(
+        "https://router.huggingface.co/hf-inference/models/" + model,
+        headers={"Authorization": f"Bearer {token}"},
+        json={"inputs": prompt, "parameters": {"width": width, "height": height}},
+        timeout=60.0,
+    )
+    response.raise_for_status()
+    return response.content
+
+
+def _stock_image(prompt: str) -> bytes:
+    key = os.environ.get("PEXELS_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("PEXELS_API_KEY not set")
+    query = prompt.split(",")[0][:100]
+    response = httpx.get(
+        "https://api.pexels.com/v1/search",
+        headers={"Authorization": key},
+        params={"query": query, "per_page": 5, "orientation": "portrait"},
+        timeout=20.0,
+    )
+    response.raise_for_status()
+    photos = response.json().get("photos", [])
+    if not photos:
+        raise RuntimeError("No matching stock photos")
+    photo = photos[0]
+    result = httpx.get(photo["src"]["large"], timeout=30.0, follow_redirects=True)
+    result.raise_for_status()
+    print(f"      Pexels photo: {photo.get('url', '')} by {photo.get('photographer', '')}")
+    return result.content
+
+
+def _save_valid_image(data: bytes, out_path: Path) -> None:
+    # FFmpeg is already installed by the workflow. Decode and normalize to PNG.
+    with tempfile.TemporaryDirectory() as folder:
+        source = Path(folder) / "source"
+        target = Path(folder) / "validated.png"
+        source.write_bytes(data)
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-i", str(source),
+             "-frames:v", "1", str(target)],
+            check=True, capture_output=True, timeout=30,
+        )
+        out_path.write_bytes(target.read_bytes())
+
+
 def save_scene_image(
     index: int,
     prompt: str,
@@ -121,24 +194,38 @@ def save_scene_image(
     height: int = 768,
     negative: str = DEFAULT_NEGATIVE,
 ) -> tuple[str, str]:
-    """Generate and save one image. Returns (status, detail)."""
-    api_key = os.environ.get("DEAPI_TOKEN", "").strip()
-    if not api_key:
-        return "fail", "DEAPI_TOKEN not set"
-
-    model = os.environ.get("DEAPI_MODEL", "Flux_2_Klein_4B_BF16")
+    """Try configured providers in order; never silently use a blank image."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    try:
-        img_bytes = _deapi_generate(
-            prompt,
-            api_key=api_key,
-            width=width,
-            height=height,
-            model=model,
-        )
-        out_path.write_bytes(img_bytes)
-        return "ok", "deapi"
-    except Exception as e:
-        return "fail", str(e)
+    providers = [
+        ("deapi", "DEAPI_TOKEN", lambda: _deapi_generate(
+            prompt, api_key=os.environ["DEAPI_TOKEN"].strip(),
+            width=width, height=height,
+            model=os.environ.get("DEAPI_MODEL", "Flux_2_Klein_4B_BF16"),
+            max_polls=15,
+        )),
+        ("pollinations", "POLLINATIONS_API_KEY", lambda: _pollinations(prompt, width, height)),
+        ("huggingface", "HF_TOKEN", lambda: _huggingface(prompt, width, height)),
+        ("pexels", "PEXELS_API_KEY", lambda: _stock_image(prompt)),
+    ]
+    errors = []
+    for name, secret, generate in providers:
+        if not os.environ.get(secret, "").strip():
+            errors.append(f"{secret} not set")
+            continue
+        if name in _DISABLED_PROVIDERS:
+            errors.append(f"{name} unavailable earlier in run")
+            continue
+        try:
+            print(f"      Image {index}: trying {name}", flush=True)
+            _save_valid_image(generate(), out_path)
+            return "ok", name
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            errors.append(f"{name}: HTTP {status}")
+            if status in (401, 402, 403, 404, 429):
+                _DISABLED_PROVIDERS.add(name)
+        except Exception as exc:
+            errors.append(f"{name}: {type(exc).__name__}")
+        print(f"      Image {index}: {errors[-1]}; trying fallback", flush=True)
+    return "fail", "; ".join(errors)
