@@ -16,6 +16,9 @@ on:
         default: ""
 
 env:
+  POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
+  HF_TOKEN: ${{ secrets.HF_TOKEN }}
+  PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
   GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
   DEAPI_TOKEN: ${{ secrets.DEAPI_TOKEN }}
   YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
